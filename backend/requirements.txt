@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+yfinance
+alpha_vantage
+pandas
+pandas_ta
+scikit-learn
+scipy
+numpy
+google-generativeai>=0.8.0
+mcp>=1.0.0
+python-dotenv
+tenacity
