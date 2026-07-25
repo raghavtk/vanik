@@ -1,9 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   ComposedChart, Line, XAxis, YAxis,
   CartesianGrid, Tooltip, Legend,
   ResponsiveContainer, ReferenceLine,
-  Bar, BarChart,
 } from 'recharts'
 import { fetchBacktest } from '../api.js'
 
@@ -14,16 +13,6 @@ function StatCard({ label, value, sub, color }) {
       <p className={`text-lg font-bold ${color || 'text-white'}`}>{value}</p>
       {sub && <p className="text-xs text-gray-600 mt-0.5">{sub}</p>}
     </div>
-  )
-}
-
-function SignalDot({ signal }) {
-  const colors = { BUY: '#4ade80', SELL: '#f87171', HOLD: '#94a3b8' }
-  return (
-    <span
-      className="inline-block w-2 h-2 rounded-full mr-1"
-      style={{ background: colors[signal] || '#94a3b8' }}
-    />
   )
 }
 
@@ -51,12 +40,51 @@ function CustomEquityTooltip({ active, payload, label }) {
   )
 }
 
-export default function Backtest() {
-  const [ticker, setTicker] = useState('')
+function TradeMarker({ cx, cy, payload, type }) {
+  if (cx == null || cy == null || payload?.[type] == null) return null
+  const isBuy = type === 'buyMarker'
+  return (
+    <g aria-label={`${isBuy ? 'BUY' : 'SELL'} trade marker`}>
+      <circle cx={cx} cy={cy} r={6} fill={isBuy ? '#22c55e' : '#ef4444'} stroke="#111827" strokeWidth={2} />
+      <text x={cx} y={cy + 3} textAnchor="middle" fill="white" fontSize={7} fontWeight="bold">
+        {isBuy ? 'B' : 'S'}
+      </text>
+    </g>
+  )
+}
+
+const PERIODS = [
+  { value: '6mo', label: '6 months' },
+  { value: '1y', label: '1 year' },
+  { value: '2y', label: '2 years' },
+]
+
+export default function Backtest({ defaultTicker, onNavigate }) {
+  const saved = (() => {
+    try {
+      return JSON.parse(localStorage.getItem('vanik:backtest-inputs') || '{}')
+    } catch {
+      return {}
+    }
+  })()
+  const [ticker, setTicker] = useState(defaultTicker || saved.ticker || '')
+  const [period, setPeriod] = useState(saved.period || '1y')
+  const [transactionCostBps, setTransactionCostBps] = useState(saved.transactionCostBps ?? 0)
+  const [slippageBps, setSlippageBps] = useState(saved.slippageBps ?? 0)
   const [result, setResult] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [activeTab, setActiveTab] = useState('equity')
+
+  useEffect(() => {
+    if (defaultTicker) setTicker(defaultTicker)
+  }, [defaultTicker])
+
+  useEffect(() => {
+    localStorage.setItem('vanik:backtest-inputs', JSON.stringify({
+      ticker, period, transactionCostBps, slippageBps,
+    }))
+  }, [ticker, period, transactionCostBps, slippageBps])
 
   async function run() {
     if (!ticker.trim()) return
@@ -64,7 +92,12 @@ export default function Backtest() {
     setError('')
     setResult(null)
     try {
-      const data = await fetchBacktest(ticker.trim().toUpperCase())
+      const data = await fetchBacktest(
+        ticker.trim().toUpperCase(),
+        period,
+        Number(transactionCostBps),
+        Number(slippageBps),
+      )
       setResult(data)
     } catch (err) {
       setError(err.message)
@@ -78,39 +111,84 @@ export default function Backtest() {
     ? (() => {
         const curve = result.equity_curve
         const step = Math.max(1, Math.floor(curve.length / 120))
+        const buyDates = new Set(result.trade_log.map((trade) => trade.entry_date))
+        const sellDates = new Set(result.trade_log.map((trade) => trade.exit_date))
         return curve
-          .filter((_, i) => i % step === 0 || i === curve.length - 1)
-          .map((d) => ({ ...d, date: d.date.slice(5) }))
+          .filter((d, i) => i % step === 0 || i === curve.length - 1 || buyDates.has(d.date) || sellDates.has(d.date))
+          .map((d) => ({
+            ...d,
+            date: d.date.slice(5),
+            buyMarker: buyDates.has(d.date) ? d.portfolio_value : null,
+            sellMarker: sellDates.has(d.date) ? d.portfolio_value : null,
+          }))
       })()
     : []
 
   const alphaPositive = result && result.alpha_pct >= 0
   const returnPositive = result && result.total_return_pct >= 0
+  const selectedPeriodLabel = PERIODS.find((option) => option.value === period)?.label || period
 
   return (
     <div className="p-6 max-w-5xl mx-auto">
       <div className="flex items-center gap-2 mb-1">
         <h2 className="text-xl font-bold text-white">Strategy Backtester</h2>
-        <span className="text-xs bg-purple-900 text-purple-300 px-2 py-0.5 rounded font-medium">Complex Skill</span>
+        <span className="text-xs bg-emerald-900 text-emerald-300 px-2 py-0.5 rounded font-medium">Simulation</span>
       </div>
       <p className="text-xs text-gray-500 mb-5">
-        Replays the RSI + MACD + SMA BUY/SELL/HOLD signal strategy on 1 year of history.
+        Replays the RSI + MACD + SMA BUY/SELL/HOLD signal strategy on {selectedPeriodLabel} of history.
         Long-only, full-position entries. $10,000 starting capital.
       </p>
 
-      <div className="flex gap-3 mb-6">
-        <input
-          type="text"
-          value={ticker}
-          onChange={(e) => setTicker(e.target.value.toUpperCase())}
-          onKeyDown={(e) => e.key === 'Enter' && run()}
-          placeholder="Ticker (e.g. NVDA)"
-          className="flex-1 bg-gray-800 border border-gray-700 rounded-xl px-4 py-2.5 text-sm text-gray-100 placeholder-gray-500 focus:outline-none focus:border-blue-500"
-        />
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-6 items-end">
+        <label className="col-span-2 md:col-span-1 text-xs text-gray-400">
+          Ticker
+          <input
+            type="text"
+            value={ticker}
+            onChange={(e) => setTicker(e.target.value.toUpperCase())}
+            onKeyDown={(e) => e.key === 'Enter' && run()}
+            placeholder="e.g. NVDA"
+            className="mt-1 w-full bg-gray-800 border border-gray-700 rounded-xl px-4 py-2.5 text-sm text-gray-100 placeholder-gray-500 focus:outline-none focus:border-emerald-500"
+          />
+        </label>
+        <label className="text-xs text-gray-400">
+          Period
+          <select
+            value={period}
+            onChange={(e) => setPeriod(e.target.value)}
+            className="mt-1 w-full bg-gray-800 border border-gray-700 rounded-xl px-3 py-2.5 text-sm text-gray-100"
+          >
+            {PERIODS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
+        </label>
+        <label className="text-xs text-gray-400">
+          Transaction cost (bps)
+          <input
+            type="number"
+            min="0"
+            max="500"
+            step="1"
+            value={transactionCostBps}
+            onChange={(e) => setTransactionCostBps(e.target.value)}
+            className="mt-1 w-full bg-gray-800 border border-gray-700 rounded-xl px-3 py-2.5 text-sm text-gray-100"
+          />
+        </label>
+        <label className="text-xs text-gray-400">
+          Slippage (bps)
+          <input
+            type="number"
+            min="0"
+            max="500"
+            step="1"
+            value={slippageBps}
+            onChange={(e) => setSlippageBps(e.target.value)}
+            className="mt-1 w-full bg-gray-800 border border-gray-700 rounded-xl px-3 py-2.5 text-sm text-gray-100"
+          />
+        </label>
         <button
           onClick={run}
-          disabled={loading || !ticker.trim()}
-          className="bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white px-5 py-2.5 rounded-xl text-sm font-medium transition-colors"
+          disabled={loading || !ticker.trim() || transactionCostBps === '' || slippageBps === ''}
+          className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white px-5 py-2.5 rounded-xl text-sm font-medium transition-colors"
         >
           {loading ? 'Running…' : 'Run Backtest'}
         </button>
@@ -125,7 +203,7 @@ export default function Backtest() {
       {loading && (
         <div className="flex flex-col items-center gap-3 py-16 text-gray-500">
           <div className="w-8 h-8 border-2 border-purple-500 border-t-transparent rounded-full animate-spin" />
-          <p className="text-sm">Walking forward through 1 year of data…</p>
+          <p className="text-sm">Walking forward through {selectedPeriodLabel} of data…</p>
         </div>
       )}
 
@@ -179,6 +257,11 @@ export default function Backtest() {
               value={dollar(result.initial_capital)}
               sub="$10,000 starting"
             />
+            <StatCard
+              label="Total Explicit Costs"
+              value={dollar(result.total_costs)}
+              sub={`${result.transaction_cost_bps} bps per transaction`}
+            />
           </div>
 
           {/* Best/Worst trades */}
@@ -218,7 +301,7 @@ export default function Backtest() {
                   key={t.id}
                   onClick={() => setActiveTab(t.id)}
                   className={`px-3 py-1.5 text-xs rounded-lg font-medium transition-colors ${
-                    activeTab === t.id ? 'bg-purple-600 text-white' : 'text-gray-400 hover:text-white bg-gray-800'
+                    activeTab === t.id ? 'bg-emerald-600 text-white' : 'text-gray-400 hover:text-white bg-gray-800'
                   }`}
                 >
                   {t.label}
@@ -229,7 +312,7 @@ export default function Backtest() {
             {activeTab === 'equity' && (
               <>
                 <p className="text-xs text-gray-600 mb-3">
-                  Green = Strategy portfolio · Blue = Buy &amp; Hold benchmark · Dots = Trade signals
+                  Purple = Strategy · Blue = Buy &amp; Hold · Green B = BUY · Red S = SELL
                 </p>
                 <ResponsiveContainer width="100%" height={300}>
                   <ComposedChart data={equityData} margin={{ top: 5, right: 10, left: 0, bottom: 5 }}>
@@ -270,6 +353,22 @@ export default function Backtest() {
                       strokeDasharray="4 2"
                       name="Buy & Hold"
                     />
+                    <Line
+                      dataKey="buyMarker"
+                      stroke="none"
+                      dot={(props) => <TradeMarker {...props} type="buyMarker" />}
+                      activeDot={false}
+                      isAnimationActive={false}
+                      name="BUY"
+                    />
+                    <Line
+                      dataKey="sellMarker"
+                      stroke="none"
+                      dot={(props) => <TradeMarker {...props} type="sellMarker" />}
+                      activeDot={false}
+                      isAnimationActive={false}
+                      name="SELL"
+                    />
                   </ComposedChart>
                 </ResponsiveContainer>
               </>
@@ -281,6 +380,7 @@ export default function Backtest() {
                   <p className="text-gray-500 text-sm py-8 text-center">No trades were executed in this period.</p>
                 ) : (
                   <table className="w-full text-xs">
+                    <caption className="sr-only">Completed trades for the selected backtest period</caption>
                     <thead>
                       <tr className="border-b border-gray-800">
                         {['#', 'Entry Date', 'Entry $', 'Exit Date', 'Exit $', 'Return'].map((h) => (
@@ -308,8 +408,27 @@ export default function Backtest() {
             )}
           </div>
 
+          <div className="bg-gray-900 border border-gray-800 rounded-xl p-4 text-xs text-gray-400">
+            <p className="font-semibold text-gray-200 mb-2">Simulation assumptions</p>
+            <ul className="list-disc pl-5 space-y-1">
+              {result.assumptions?.map((assumption) => <li key={assumption}>{assumption}</li>)}
+              <li>Transaction cost: {result.transaction_cost_bps} bps per execution; slippage: {result.slippage_bps} bps per side.</li>
+            </ul>
+            <div className="flex flex-wrap justify-between gap-2 mt-3 pt-3 border-t border-gray-800">
+              <span>Total explicit transaction costs: {dollar(result.total_costs)}</span>
+              {result.benchmark_total_costs != null && <span> · Benchmark costs: {dollar(result.benchmark_total_costs)}</span>}
+              <span>Data as of {result.as_of}</span>
+            </div>
+          </div>
+          {onNavigate && (
+            <div className="text-right">
+              <button onClick={() => onNavigate('chart')} className="text-xs text-emerald-400 hover:text-emerald-300">
+                View historical chart →
+              </button>
+            </div>
+          )}
           <p className="text-xs text-gray-600 text-center">
-            Past performance does not guarantee future results. This is a simplified simulation — no transaction costs, slippage, or taxes.
+            Past performance does not guarantee future results. This simplified simulation excludes taxes, dividends, and cash yield.
           </p>
         </div>
       )}

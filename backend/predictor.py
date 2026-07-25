@@ -1,102 +1,82 @@
 """
 ML price prediction module.
 
-Uses 1 year of OHLCV data + technical indicators as features, trains a
-RandomForestRegressor, and predicts the next 7 / 14 / 30 calendar days.
+Uses 2 years of OHLCV data + technical indicators as features, validates a
+RandomForestRegressor with purged walk-forward folds, and predicts the next
+7 / 14 / 30 NYSE sessions.
 
 Returns:
   {
     ticker, last_price, horizon_days,
     predicted_prices: [{date, predicted, lower, upper}],
     trend: "Bullish" | "Bearish" | "Neutral",
-    trend_pct: float,          # expected % move over horizon
-    model_r2: float,           # in-sample R² (0–1)
+    trend_pct: float,
+    model_r2: float,
     feature_importance: {name: score},
     disclaimer: str
   }
 """
 
 import json
-from datetime import date, timedelta
-
 import numpy as np
 import pandas as pd
-import pandas_ta as ta
 from fastapi import HTTPException
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
-from sklearn.linear_model import Ridge
-from sklearn.metrics import r2_score
-from sklearn.model_selection import TimeSeriesSplit
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import TimeSeriesSplit
 
 import cache
 import data as data_module
+import indicators as ind
 
 
 # ── Feature engineering ───────────────────────────────────────────────────────
 
 def _build_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Add all indicator-based features to a Close/Volume dataframe."""
     df = df.copy()
+    close = df["close"]
 
-    # Price-derived
-    df["return_1d"] = df["close"].pct_change(1)
-    df["return_5d"] = df["close"].pct_change(5)
-    df["return_10d"] = df["close"].pct_change(10)
-    df["return_20d"] = df["close"].pct_change(20)
+    # Momentum
+    df["return_1d"] = close.pct_change(1)
+    df["return_5d"] = close.pct_change(5)
+    df["return_10d"] = close.pct_change(10)
+    df["return_20d"] = close.pct_change(20)
 
     # Volatility
     df["vol_10d"] = df["return_1d"].rolling(10).std()
     df["vol_20d"] = df["return_1d"].rolling(20).std()
 
-    # Technicals
-    df["rsi_14"] = ta.rsi(df["close"], length=14)
-    df["rsi_7"] = ta.rsi(df["close"], length=7)
+    # RSI
+    df["rsi_14"] = ind.rsi(close, 14)
+    df["rsi_7"] = ind.rsi(close, 7)
 
-    macd_df = ta.macd(df["close"], fast=12, slow=26, signal=9)
-    if macd_df is not None and not macd_df.empty:
-        macd_col = [c for c in macd_df.columns if c.startswith("MACD_") and "s" not in c.lower() and "h" not in c.lower()]
-        sig_col = [c for c in macd_df.columns if "MACDs" in c]
-        hist_col = [c for c in macd_df.columns if "MACDh" in c]
-        if macd_col:
-            df["macd"] = macd_df[macd_col[0]]
-        if sig_col:
-            df["macd_signal"] = macd_df[sig_col[0]]
-        if hist_col:
-            df["macd_hist"] = macd_df[hist_col[0]]
+    # MACD
+    macd_line, signal_line, hist = ind.macd(close, 12, 26, 9)
+    df["macd"] = macd_line
+    df["macd_signal"] = signal_line
+    df["macd_hist"] = hist
 
-    df["sma_10"] = ta.sma(df["close"], length=10)
-    df["sma_20"] = ta.sma(df["close"], length=20)
-    df["sma_50"] = ta.sma(df["close"], length=50)
-    df["sma_200"] = ta.sma(df["close"], length=200)
+    # SMAs & price-relative features
+    for n in [10, 20, 50, 200]:
+        sma_val = ind.sma(close, n)
+        df[f"sma_{n}"] = sma_val
+        df[f"price_vs_sma_{n}"] = (close - sma_val) / sma_val
 
-    # Price relative to SMAs (normalised)
-    for col in ["sma_10", "sma_20", "sma_50", "sma_200"]:
-        df[f"price_vs_{col}"] = (df["close"] - df[col]) / df[col]
-
-    # Bollinger Bands width
-    bb = ta.bbands(df["close"], length=20)
-    if bb is not None and not bb.empty:
-        bbu = [c for c in bb.columns if "BBU" in c]
-        bbl = [c for c in bb.columns if "BBL" in c]
-        bbm = [c for c in bb.columns if "BBM" in c]
-        if bbu and bbl and bbm:
-            df["bb_width"] = (bb[bbu[0]] - bb[bbl[0]]) / bb[bbm[0]]
-            df["bb_pct"] = (df["close"] - bb[bbl[0]]) / (bb[bbu[0]] - bb[bbl[0]])
+    # Bollinger Bands
+    upper, lower, middle = ind.bbands(close, 20)
+    band_width = upper - lower
+    df["bb_width"] = band_width / middle.replace(0, np.nan)
+    df["bb_pct"] = (close - lower) / band_width.replace(0, np.nan)
 
     # Volume
     df["vol_ratio"] = df["volume"] / df["volume"].rolling(20).mean()
 
-    # High/Low range
-    df["hl_pct"] = (df["high"] - df["low"]) / df["close"]
+    # High/low range
+    df["hl_pct"] = (df["high"] - df["low"]) / close
 
     return df
-
-
-def _make_target(df: pd.DataFrame, horizon: int) -> pd.Series:
-    """Future return over `horizon` days as the regression target."""
-    return df["close"].shift(-horizon) / df["close"] - 1
 
 
 FEATURE_COLS = [
@@ -110,60 +90,81 @@ FEATURE_COLS = [
 ]
 
 
-# ── Core prediction ───────────────────────────────────────────────────────────
+def _make_model() -> Pipeline:
+    return Pipeline([
+        ("scaler", StandardScaler()),
+        ("rf", RandomForestRegressor(n_estimators=120, max_depth=6, random_state=42, n_jobs=-1)),
+    ])
 
-def _predict_horizon(df: pd.DataFrame, horizon: int) -> tuple[float, float, float]:
-    """
-    Train on the first 80% of data, evaluate R², predict the next `horizon`-day
-    forward return from the most recent row.
 
-    Returns (predicted_return, r2, std_of_residuals)
-    """
+def _predict_horizon(df: pd.DataFrame, horizon: int, validate: bool = True):
     feat_df = _build_features(df)
-    feat_df["target"] = _make_target(feat_df, horizon)
+    feat_df["target"] = feat_df["close"].shift(-horizon) / feat_df["close"] - 1
 
     available_cols = [c for c in FEATURE_COLS if c in feat_df.columns]
-    feat_df = feat_df.dropna(subset=available_cols + ["target"])
+    latest_features = feat_df.dropna(subset=available_cols)[available_cols].iloc[[-1]].values
+    training_df = feat_df.dropna(subset=available_cols + ["target"])
 
-    if len(feat_df) < 60:
-        raise ValueError("Not enough data for prediction (need ≥ 60 rows after dropna)")
+    if len(training_df) < 60:
+        raise ValueError("Not enough data after dropna")
 
-    X = feat_df[available_cols].values
-    y = feat_df["target"].values
+    X = training_df[available_cols].values
+    y = training_df["target"].values
 
-    split = int(len(X) * 0.8)
-    X_train, X_test = X[:split], X[split:]
-    y_train, y_test = y[:split], y[split:]
+    if validate:
+        fold_truth = []
+        fold_predictions = []
+        splitter = TimeSeriesSplit(n_splits=3, gap=horizon)
+        for train_index, test_index in splitter.split(X):
+            fold_model = _make_model()
+            fold_model.fit(X[train_index], y[train_index])
+            fold_truth.extend(y[test_index])
+            fold_predictions.extend(fold_model.predict(X[test_index]))
+        y_test = np.asarray(fold_truth)
+        y_pred_test = np.asarray(fold_predictions)
+    else:
+        split = max(1, int(len(X) * 0.8))
+        y_test = y[split:]
+        y_pred_test = np.zeros_like(y_test)
 
-    model = Pipeline([
-        ("scaler", StandardScaler()),
-        ("rf", RandomForestRegressor(n_estimators=200, max_depth=6, random_state=42, n_jobs=-1)),
-    ])
-    model.fit(X_train, y_train)
+    r2 = float(r2_score(y_test, y_pred_test)) if validate else 0.0
+    baseline_pred = np.zeros_like(y_test)
+    baseline_r2 = float(r2_score(y_test, baseline_pred)) if validate else 0.0
+    mae = float(mean_absolute_error(y_test, y_pred_test)) if validate else 0.0
+    rmse = float(np.sqrt(mean_squared_error(y_test, y_pred_test))) if validate else 0.0
+    residuals = y_test - y_pred_test
+    # A held-out absolute-error quantile is an empirical, walk-forward interval
+    # width. It is more honest than presenting a normal-theory confidence band.
+    residual_q90 = float(np.quantile(np.abs(residuals), 0.90))
+    direction_accuracy = float(np.mean(np.sign(y_test) == np.sign(y_pred_test)))
 
-    y_pred_test = model.predict(X_test)
-    r2 = float(r2_score(y_test, y_pred_test))
-    residual_std = float(np.std(y_test - y_pred_test))
+    model = _make_model()
+    model.fit(X, y)
+    predicted_return = float(model.predict(latest_features)[0])
 
-    # Predict on last known row (which has no target yet)
-    last_features = feat_df[available_cols].iloc[[-1]].values
-    predicted_return = float(model.predict(last_features)[0])
-
-    # Feature importance from the RF inside the pipeline
     fi = dict(zip(available_cols, model.named_steps["rf"].feature_importances_))
     fi_top = dict(sorted(fi.items(), key=lambda x: -x[1])[:8])
 
-    return predicted_return, r2, residual_std, fi_top
+    quality = {
+        "r2": r2,
+        "baseline_r2": baseline_r2,
+        "mae_pct": mae * 100,
+        "rmse_pct": rmse * 100,
+        "test_samples": len(y_test),
+        "direction_accuracy_pct": direction_accuracy * 100,
+    }
+    return predicted_return, quality, residual_q90, fi_top
 
 
 def compute_prediction(ticker: str, horizon_days: int = 30) -> dict:
+    horizon_days = min(horizon_days, 30)
     cache_key = f"prediction:{ticker}:{horizon_days}"
     cached = cache.get(cache_key)
     if cached:
         return json.loads(cached)
 
     try:
-        history = data_module.get_history(ticker, "1y")
+        history = data_module.get_history(ticker, "2y")
         if len(history) < 80:
             raise ValueError("Need at least 80 trading days of history")
 
@@ -174,36 +175,24 @@ def compute_prediction(ticker: str, horizon_days: int = 30) -> dict:
         last_price = float(df["close"].iloc[-1])
         last_date = df.index[-1].date()
 
-        # Get predictions for each sub-horizon to build the curve
-        sub_horizons = sorted({7, 14, min(horizon_days, 30), horizon_days})
-        sub_horizons = sorted(set(h for h in sub_horizons if h <= 30))
+        sub_horizons = sorted({7, 14, horizon_days})
 
-        # Use the main horizon for R²/feature importance
-        pred_return, r2, res_std, feat_imp = _predict_horizon(df, min(horizon_days, 30))
+        pred_return, quality, error_q90, feat_imp = _predict_horizon(df, horizon_days)
 
-        # Build a daily prediction curve (linear interpolation between sub-horizon points)
         points = {}
         for h in sub_horizons:
             try:
-                pr, _, _, _ = _predict_horizon(df, h)
+                pr, _, _, _ = _predict_horizon(df, h, validate=False)
                 points[h] = pr
             except Exception:
                 points[h] = pred_return * (h / horizon_days)
 
-        # Interpolate day-by-day
+        # Build day-by-day prediction curve
         predicted_prices = []
-        trading_days = 0
-        cal_day = 0
-        while trading_days < min(horizon_days, 30):
-            cal_day += 1
-            target_date = last_date + timedelta(days=cal_day)
-            if target_date.weekday() >= 5:  # skip weekends
-                continue
-            trading_days += 1
+        for trading_days, target_date in enumerate(
+            data_module.next_trading_dates(last_date, horizon_days), start=1
+        ):
 
-            # Interpolate return for this trading day
-            frac = trading_days / min(horizon_days, 30)
-            # Use closest horizon points
             sorted_h = sorted(points.keys())
             interp_return = 0.0
             for i, h in enumerate(sorted_h):
@@ -219,19 +208,21 @@ def compute_prediction(ticker: str, horizon_days: int = 30) -> dict:
                 interp_return = points[sorted_h[-1]]
 
             predicted_price = round(last_price * (1 + interp_return), 2)
-            # Confidence band widens over time
-            ci_width = res_std * last_price * (trading_days / min(horizon_days, 30)) ** 0.5
+            ci_width = error_q90 * last_price * (trading_days / horizon_days) ** 0.5
             predicted_prices.append({
                 "date": str(target_date),
                 "predicted": predicted_price,
-                "lower": round(predicted_price - 1.96 * ci_width, 2),
-                "upper": round(predicted_price + 1.96 * ci_width, 2),
+                "lower": round(max(0, predicted_price - ci_width), 2),
+                "upper": round(predicted_price + ci_width, 2),
             })
 
         final_pred_price = predicted_prices[-1]["predicted"] if predicted_prices else last_price
         trend_pct = round(((final_pred_price - last_price) / last_price) * 100, 2)
 
-        if trend_pct > 2:
+        model_quality = "weak" if quality["r2"] <= 0 else "limited" if quality["r2"] < 0.25 else "moderate"
+        if model_quality == "weak":
+            trend = "Unreliable"
+        elif trend_pct > 2:
             trend = "Bullish"
         elif trend_pct < -2:
             trend = "Bearish"
@@ -241,16 +232,26 @@ def compute_prediction(ticker: str, horizon_days: int = 30) -> dict:
         result = {
             "ticker": ticker.upper(),
             "last_price": round(last_price, 2),
-            "horizon_days": min(horizon_days, 30),
+            "horizon_days": horizon_days,
             "predicted_prices": predicted_prices,
             "trend": trend,
             "trend_pct": trend_pct,
-            "model_r2": round(max(r2, 0.0), 4),
+            "model_r2": round(quality["r2"], 4),
+            "baseline_r2": round(quality["baseline_r2"], 4),
+            "model_mae_pct": round(quality["mae_pct"], 2),
+            "model_rmse_pct": round(quality["rmse_pct"], 2),
+            "test_samples": quality["test_samples"],
+            "direction_accuracy_pct": round(quality["direction_accuracy_pct"], 1),
+            "baseline_label": "zero-return baseline",
+            "model_edge_vs_baseline": round(quality["r2"] - quality["baseline_r2"], 4),
+            "model_quality": model_quality,
+            "uncertainty_label": "Empirical 90% walk-forward absolute-error range (not a guarantee)",
+            "as_of": str(last_date),
             "feature_importance": {k: round(v, 4) for k, v in feat_imp.items()},
             "disclaimer": "ML predictions are probabilistic estimates, not financial advice. Past model performance does not guarantee future accuracy.",
         }
 
-        cache.set(cache_key, json.dumps(result), 1800)  # 30 min cache
+        cache.set(cache_key, json.dumps(result), 1800)
         return result
 
     except HTTPException:

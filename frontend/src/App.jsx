@@ -1,70 +1,68 @@
-import { useState } from 'react'
-import Chat from './components/Chat.jsx'
-import Screener from './components/Screener.jsx'
-import Portfolio from './components/Portfolio.jsx'
-import Signals from './components/Signals.jsx'
-import Chart from './components/Chart.jsx'
-import EarningsCalendar from './components/EarningsCalendar.jsx'
-import Prediction from './components/Prediction.jsx'
-import Backtest from './components/Backtest.jsx'
+import { lazy, Suspense } from 'react'
+import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 
-const TABS = [
-  { id: 'chat', label: 'AI Assistant' },
-  { id: 'screener', label: 'Screener' },
-  { id: 'portfolio', label: 'Portfolio' },
-  { id: 'signals', label: 'Signals' },
-  { id: 'chart', label: 'Chart' },
-  { id: 'earnings', label: 'Earnings' },
-  { id: 'prediction', label: 'Predict' },
-  { id: 'backtest', label: 'Backtest' },
+const Chat = lazy(() => import('./components/Chat.jsx'))
+const Discover = lazy(() => import('./components/Discover.jsx'))
+const PortfolioWorkspace = lazy(() => import('./components/PortfolioWorkspace.jsx'))
+const CompanyResearch = lazy(() => import('./components/CompanyResearch.jsx'))
+const DeterministicTools = lazy(() => import('./components/DeterministicTools.jsx'))
+const ResearchLab = lazy(() => import('./components/ResearchLab.jsx'))
+const Benchmarks = lazy(() => import('./components/Benchmarks.jsx'))
+
+const NAVIGATION = [
+  { to: '/portfolio', label: 'Portfolio' },
+  { to: '/discover', label: 'Discover' },
+  { to: '/company/AAPL', label: 'Screener' },
+  { to: '/assistant', label: 'Assistant' },
+  { to: '/tools', label: 'Tools' },
+  { to: '/lab', label: 'Predictive Tools' },
 ]
 
-export default function App() {
-  const [activeTab, setActiveTab] = useState('chat')
-  const [signalsTicker, setSignalsTicker] = useState('')
+function AssistantPage() {
+  const location = useLocation()
+  const navigate = useNavigate()
+  return <Chat onTickerClick={(ticker) => navigate(`/company/${ticker}`)} initialPrompt={location.state?.prompt || ''} onPromptConsumed={() => navigate(location.pathname, { replace: true, state: {} })} />
+}
 
-  function handleTickerClick(ticker) {
-    setSignalsTicker(ticker)
-    setActiveTab('signals')
-  }
-
+function Shell() {
   return (
-    <div className="min-h-screen flex flex-col bg-gray-950">
-      {/* Header */}
-      <header className="bg-gray-900 border-b border-gray-800 px-4 py-3 flex items-center gap-3">
-        <div className="text-blue-400 text-xl font-bold">📈</div>
-        <span className="text-white font-semibold text-lg tracking-tight">Stock Trading Helper</span>
-        <span className="text-xs text-gray-500 ml-1">Not financial advice.</span>
+    <div className="flex min-h-screen flex-col bg-gray-950">
+      <header className="border-b border-gray-800 bg-gray-900">
+        <div className="mx-auto flex max-w-7xl items-center gap-4 px-4 py-3 md:px-8">
+          <Link to="/portfolio" className="flex items-center gap-2" aria-label="Vanik home">
+            <svg viewBox="0 0 32 32" aria-hidden="true" className="h-8 w-8 rounded-lg">
+              <rect width="32" height="32" rx="8" fill="#059669" />
+              <path d="M7 9.5 14.2 23 25 7" fill="none" stroke="white" strokeWidth="3.4" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="m20.5 7 4.5 0 0 4.5" fill="none" stroke="#a7f3d0" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+            <span className="text-lg font-semibold text-white">Vanik</span>
+          </Link>
+          <span className="hidden text-xs text-gray-500 sm:inline">Research clearly. Decide independently.</span>
+          <Link to="/settings" className="ml-auto text-xs text-gray-500 hover:text-gray-300">Data & diagnostics</Link>
+        </div>
+        <nav aria-label="Primary" className="mx-auto flex max-w-7xl overflow-x-auto px-2 md:px-6">
+          {NAVIGATION.map((item) => <NavLink key={item.to} to={item.to} className={({ isActive }) => `whitespace-nowrap border-b-2 px-4 py-3 text-sm font-medium ${isActive ? 'border-emerald-500 text-emerald-400' : 'border-transparent text-gray-400 hover:text-gray-200'}`}>{item.label}</NavLink>)}
+        </nav>
       </header>
-
-      {/* Tab bar */}
-      <nav className="bg-gray-900 border-b border-gray-800 flex overflow-x-auto">
-        {TABS.map((tab) => (
-          <button
-            key={tab.id}
-            onClick={() => setActiveTab(tab.id)}
-            className={`px-5 py-3 text-sm font-medium whitespace-nowrap transition-colors border-b-2 ${
-              activeTab === tab.id
-                ? 'border-blue-500 text-blue-400'
-                : 'border-transparent text-gray-400 hover:text-gray-200'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </nav>
-
-      {/* Tab content */}
       <main className="flex-1 overflow-auto">
-        {activeTab === 'chat' && <Chat onTickerClick={handleTickerClick} />}
-        {activeTab === 'screener' && <Screener />}
-        {activeTab === 'portfolio' && <Portfolio />}
-        {activeTab === 'signals' && <Signals defaultTicker={signalsTicker} />}
-        {activeTab === 'chart' && <Chart />}
-        {activeTab === 'earnings' && <EarningsCalendar />}
-        {activeTab === 'prediction' && <Prediction />}
-        {activeTab === 'backtest' && <Backtest />}
+        <Suspense fallback={<div role="status" className="p-12 text-center text-sm text-gray-400">Opening your research workspace…</div>}>
+          <Routes>
+            <Route path="/portfolio" element={<PortfolioWorkspace />} />
+            <Route path="/discover" element={<Discover />} />
+            <Route path="/company/:ticker" element={<CompanyResearch />} />
+            <Route path="/assistant" element={<AssistantPage />} />
+            <Route path="/tools" element={<DeterministicTools />} />
+            <Route path="/lab" element={<ResearchLab />} />
+            <Route path="/settings" element={<Benchmarks />} />
+            <Route path="*" element={<Navigate to="/portfolio" replace />} />
+          </Routes>
+        </Suspense>
       </main>
+      <footer className="border-t border-gray-900 px-4 py-2 text-center text-[11px] text-gray-600">Research software, not financial advice. Check source dates and filings before acting.</footer>
     </div>
   )
+}
+
+export default function App() {
+  return <BrowserRouter><Shell /></BrowserRouter>
 }
